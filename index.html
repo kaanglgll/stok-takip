@@ -2556,6 +2556,7 @@
             const colorMap = {
                 'Nakit': { bg: '#10b981', border: '#059669' },
                 'Kredi Kartı': { bg: '#6366f1', border: '#4f46e5' },
+                'Online': { bg: '#d946ef', border: '#c026d3' },
             };
             const defaultColors = [
                 { bg: '#10b981', border: '#059669' },
@@ -2731,7 +2732,9 @@
                         ? '<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 text-xs font-semibold"><span class="w-1.5 h-1.5 rounded-full bg-indigo-400"></span>Kredi Kartı</span>'
                         : `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full bg-slate-500/10 text-slate-400 border border-slate-500/20 text-xs font-medium">${escapeHtml(item.payment_method)}</span>`;
 
-                const saleTypeBadge = item.sale_type === 'Toptan'
+                const saleTypeBadge = item.sale_type === 'Online'
+                    ? '<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-fuchsia-500/10 text-fuchsia-400 border border-fuchsia-500/20 text-xs font-semibold"><span class="w-1.5 h-1.5 rounded-full bg-fuchsia-400"></span>Online</span>'
+                    : item.sale_type === 'Toptan'
                     ? '<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-500/10 text-amber-400 border border-amber-500/20 text-xs font-semibold"><span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>Toptan</span>'
                     : '<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-sky-500/10 text-sky-400 border border-sky-500/20 text-xs font-semibold"><span class="w-1.5 h-1.5 rounded-full bg-sky-400"></span>Perakende</span>';
 

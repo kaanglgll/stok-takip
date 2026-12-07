@@ -3,8 +3,12 @@ Stok Takip Sistemi - FastAPI Backend
 =====================================
 Yerel ağda çalışan, SQLite tabanlı, yüksek hızlı stok takip API'si.
 
-Başlatmak için:
-    uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+Başlatmak için (sadece bu bilgisayardan erişim):
+    uvicorn main:app --port 8000
+
+Dükkândaki başka cihazlardan (ör. tablet) erişim gerekiyorsa:
+    uvicorn main:app --host 0.0.0.0 --port 8000
+Her iki durumda da giriş şifresi (.env → POS_USER / POS_PASSWORD) zorunludur.
 """
 
 import logging
@@ -13,12 +17,13 @@ from datetime import date
 
 from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
 from sqlalchemy import case, func
 from sqlalchemy.orm import Session, joinedload, subqueryload
 
-from database import Base, engine, get_db
-from models import Product, ProductVariant, SalesHistory
+from config import BASE_DIR, settings
+from database import get_db, init_db
+from models import Product, ProductVariant, SalesHistory, SyncState, WcOrder
+from security import BasicAuthMiddleware
 from schemas import (
     CriticalStockItem,
     HourlyDensityItem,
@@ -38,7 +43,7 @@ from schemas import (
     SyncStatusResponse,
     TopSellerItem,
 )
-from scheduler import start_scheduler, stop_scheduler, sync_to_cloud
+from scheduler import start_scheduler, stop_scheduler, sync_job
 
 # ──────────────────────────────────────────────
 # Logging yapılandırması
@@ -58,7 +63,7 @@ logger = logging.getLogger("stock_tracker.api")
 async def lifespan(app: FastAPI):
     """Uygulama başlatılırken ve kapatılırken çalışacak işlemler."""
     # Başlangıç: Tabloları oluştur ve zamanlayıcıyı başlat
-    Base.metadata.create_all(bind=engine)
+    init_db()
     logger.info("✓ Veritabanı tabloları oluşturuldu/doğrulandı.")
     start_scheduler()
     yield
@@ -79,6 +84,12 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+app.add_middleware(BasicAuthMiddleware, user=settings.pos_user, password=settings.pos_password)
+
+
+def local_time(column):
+    """UTC saklanan zamanı raporlar için Türkiye saatine çevirir (SQLite)."""
+    return func.datetime(column, f"{settings.tz_offset_hours:+d} hours")
 
 
 # ══════════════════════════════════════════════
@@ -363,6 +374,13 @@ def update_variant(
     for field, value in update_data.items():
         setattr(db_variant, field, value)
 
+    if "barcode" in update_data:
+        # Barkod = sitedeki SKU; değiştiyse site eşlemesi yeniden yapılmalı
+        db_variant.wc_product_id = None
+        db_variant.wc_variation_id = None
+    if "stock_quantity" in update_data or "barcode" in update_data:
+        db_variant.mark_stock_changed()
+
     db.commit()
     db.refresh(db_variant)
     logger.info(f"Varyasyon güncellendi: #{variant_id} → {update_data}")
@@ -455,8 +473,8 @@ def create_sale(sale: SaleCreate, db: Session = Depends(get_db)):
     # Toplam fiyat hesapla
     total_price = effective_unit_price * sale.quantity
 
-    # Stok düşür
-    variant.stock_quantity -= sale.quantity
+    # Stok düşür (atomik) ve varyasyonu siteye gönderilecek olarak işaretle
+    variant.change_stock(-sale.quantity)
 
     # Satış kaydı oluştur
     db_sale = SalesHistory(
@@ -504,10 +522,28 @@ def get_sync_status(db: Session = Depends(get_db)):
         .first()
     )
 
+    pending_variants = (
+        db.query(ProductVariant)
+        .filter(
+            ProductVariant.stock_version != ProductVariant.synced_version,
+            ProductVariant.barcode.isnot(None),
+            func.coalesce(ProductVariant.wc_product_id, -1) != 0,
+        )
+        .count()
+    )
+    not_on_site = db.query(ProductVariant).filter(ProductVariant.wc_product_id == 0).count()
+    state = {row.key: row.value for row in db.query(SyncState).all()}
+
     return SyncStatusResponse(
         pending_count=pending,
         synced_count=synced,
         last_sync=last_synced_record.sale_date if last_synced_record else None,
+        woocommerce_enabled=settings.woocommerce_enabled,
+        pending_variants=pending_variants,
+        not_on_site=not_on_site,
+        online_orders=db.query(WcOrder).filter(WcOrder.applied == True).count(),  # noqa: E712
+        last_run=state.get("last_run") or None,
+        last_error=state.get("last_error") or None,
     )
 
 
@@ -518,8 +554,25 @@ def get_sync_status(db: Session = Depends(get_db)):
 )
 def trigger_sync():
     """Zamanlayıcıyı beklemeden manuel olarak senkronizasyonu tetikler."""
-    sync_to_cloud()
-    return {"message": "Senkronizasyon tetiklendi. Detaylar için konsol loglarını kontrol edin."}
+    if not settings.woocommerce_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="WooCommerce ayarlı değil (.env → WC_URL, WC_CONSUMER_KEY, WC_CONSUMER_SECRET).",
+        )
+    report = sync_job()
+    if report is None:
+        raise HTTPException(status_code=500, detail="Senkron çalıştırılamadı, konsol loglarına bakın.")
+    return {
+        "orders_applied": report.orders_applied,
+        "orders_reverted": report.orders_reverted,
+        "pushed": report.pushed,
+        "push_failed": report.push_failed,
+        "not_on_site": report.not_on_site,
+        "unknown_skus": report.unknown_skus,
+        "oversold": report.oversold,
+        "requests": report.requests,
+        "errors": report.errors,
+    }
 
 
 # ══════════════════════════════════════════════
@@ -555,8 +608,8 @@ def report_summary(
         )
         .join(ProductVariant, SalesHistory.variant_id == ProductVariant.id)
         .filter(
-            func.date(SalesHistory.sale_date) >= start_date,
-            func.date(SalesHistory.sale_date) <= end_date,
+            func.date(local_time(SalesHistory.sale_date)) >= start_date,
+            func.date(local_time(SalesHistory.sale_date)) <= end_date,
         )
         .first()
     )
@@ -619,15 +672,15 @@ def report_revenue_trend(
     """
     rows = (
         db.query(
-            func.strftime("%Y-%m-%d", SalesHistory.sale_date).label("day"),
+            func.strftime("%Y-%m-%d", local_time(SalesHistory.sale_date)).label("day"),
             func.sum(SalesHistory.total_price).label("revenue"),
         )
         .filter(
-            func.date(SalesHistory.sale_date) >= start_date,
-            func.date(SalesHistory.sale_date) <= end_date,
+            func.date(local_time(SalesHistory.sale_date)) >= start_date,
+            func.date(local_time(SalesHistory.sale_date)) <= end_date,
         )
-        .group_by(func.strftime("%Y-%m-%d", SalesHistory.sale_date))
-        .order_by(func.strftime("%Y-%m-%d", SalesHistory.sale_date))
+        .group_by(func.strftime("%Y-%m-%d", local_time(SalesHistory.sale_date)))
+        .order_by(func.strftime("%Y-%m-%d", local_time(SalesHistory.sale_date)))
         .all()
     )
 
@@ -646,13 +699,13 @@ def report_payment_types(
     db: Session = Depends(get_db),
 ):
     """
-    Belirtilen tarih aralığındaki Nakit ve Kredi Kartı ciro dağılımı.
-    Sadece 'Nakit' ve 'Kredi Kartı' gruplaması döner; mock/test 'cash' ve 'card'
-    değerleri bu iki grup altında birleştirilir.
+    Belirtilen tarih aralığındaki Nakit, Kredi Kartı ve Online (site) ciro dağılımı.
+    Mock/test 'cash' ve 'card' değerleri Nakit / Kredi Kartı altında birleştirilir.
     """
     norm_payment = case(
         (func.lower(SalesHistory.payment_method).in_(["cash", "nakit"]), "Nakit"),
         (func.lower(SalesHistory.payment_method).in_(["card", "kredi kartı", "kredi karti", "kredi_karti"]), "Kredi Kartı"),
+        (func.lower(SalesHistory.payment_method) == "online", "Online"),
         else_=None,
     )
 
@@ -662,8 +715,8 @@ def report_payment_types(
             func.sum(SalesHistory.total_price).label("revenue"),
         )
         .filter(
-            func.date(SalesHistory.sale_date) >= start_date,
-            func.date(SalesHistory.sale_date) <= end_date,
+            func.date(local_time(SalesHistory.sale_date)) >= start_date,
+            func.date(local_time(SalesHistory.sale_date)) <= end_date,
             norm_payment.isnot(None),
         )
         .group_by(norm_payment)
@@ -694,17 +747,17 @@ def report_hourly_density(
     """
     rows = (
         db.query(
-            func.strftime("%w", SalesHistory.sale_date).label("dow"),
-            func.strftime("%H", SalesHistory.sale_date).label("hr"),
+            func.strftime("%w", local_time(SalesHistory.sale_date)).label("dow"),
+            func.strftime("%H", local_time(SalesHistory.sale_date)).label("hr"),
             func.count(SalesHistory.id).label("cnt"),
         )
         .filter(
-            func.date(SalesHistory.sale_date) >= start_date,
-            func.date(SalesHistory.sale_date) <= end_date,
+            func.date(local_time(SalesHistory.sale_date)) >= start_date,
+            func.date(local_time(SalesHistory.sale_date)) <= end_date,
         )
         .group_by(
-            func.strftime("%w", SalesHistory.sale_date),
-            func.strftime("%H", SalesHistory.sale_date),
+            func.strftime("%w", local_time(SalesHistory.sale_date)),
+            func.strftime("%H", local_time(SalesHistory.sale_date)),
         )
         .all()
     )
@@ -788,8 +841,8 @@ def report_top_sellers(
         .join(ProductVariant, SalesHistory.variant_id == ProductVariant.id)
         .join(Product, ProductVariant.product_id == Product.id)
         .filter(
-            func.date(SalesHistory.sale_date) >= start_date,
-            func.date(SalesHistory.sale_date) <= end_date,
+            func.date(local_time(SalesHistory.sale_date)) >= start_date,
+            func.date(local_time(SalesHistory.sale_date)) <= end_date,
         )
         .group_by(Product.id)
         .order_by(func.sum(SalesHistory.quantity).desc())
@@ -842,8 +895,8 @@ def report_sales_details(
         .join(ProductVariant, SalesHistory.variant_id == ProductVariant.id)
         .join(Product, ProductVariant.product_id == Product.id)
         .filter(
-            func.date(SalesHistory.sale_date) >= start_date,
-            func.date(SalesHistory.sale_date) <= end_date,
+            func.date(local_time(SalesHistory.sale_date)) >= start_date,
+            func.date(local_time(SalesHistory.sale_date)) <= end_date,
         )
         .order_by(SalesHistory.sale_date.desc())
         .all()
@@ -891,8 +944,10 @@ def health_check():
 )
 def serve_frontend():
     """POS arayüzünü (index.html) sunar."""
-    return FileResponse("index.html")
+    return FileResponse(BASE_DIR / "index.html")
 
 
-# Statik dosya servisi (ileride CSS/JS/img dosyaları eklenirse)
-app.mount("/static", StaticFiles(directory="."), name="static")
+# NOT: Eski sürümdeki `app.mount("/static", StaticFiles(directory="."))` satırı
+# proje klasörünün tamamını (veritabanı ve kaynak kod dahil) dışarı açıyordu.
+# İleride CSS/JS/görsel gerekirse yalnızca ayrı bir `static/` klasörü açılmalı:
+#     app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")

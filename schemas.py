@@ -3,10 +3,19 @@ Pydantic şemaları.
 API istek/yanıt validasyonu ve serileştirme için kullanılır.
 """
 
-from datetime import datetime
-from typing import Optional
+from datetime import datetime, timezone
+from typing import Annotated, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Veritabanındaki saatler UTC ama saat dilimi bilgisi olmadan saklanıyor.
+    Yanıtta '+00:00' ekiyle gönderilir; böylece tarayıcı doğru yerel saati gösterir."""
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+UtcDatetime = Annotated[datetime, AfterValidator(_as_utc)]
 
 
 # ──────────────────────────────────────────────
@@ -107,7 +116,7 @@ class SaleResponse(BaseModel):
     payment_method: str
     sale_type: str
     customer_name: Optional[str] = None
-    sale_date: datetime
+    sale_date: UtcDatetime
     is_synced: bool
 
     model_config = {"from_attributes": True}
@@ -121,9 +130,15 @@ class SaleResponse(BaseModel):
 class SyncStatusResponse(BaseModel):
     """Senkronizasyon durumu yanıtı."""
 
-    pending_count: int
+    pending_count: int  # siteye yansımamış satış kaydı
     synced_count: int
-    last_sync: Optional[datetime] = None
+    last_sync: Optional[UtcDatetime] = None
+    woocommerce_enabled: bool = False
+    pending_variants: int = 0  # stoğu siteye gönderilmeyi bekleyen varyasyon
+    not_on_site: int = 0  # barkodu sitede bulunamayan varyasyon
+    online_orders: int = 0  # içeri alınmış site siparişi
+    last_run: Optional[UtcDatetime] = None
+    last_error: Optional[str] = None
 
 
 # ──────────────────────────────────────────────
@@ -194,7 +209,7 @@ class TopSellerItem(BaseModel):
 class SaleDetailItem(BaseModel):
     """Detaylı satış geçmişi öğesi."""
 
-    sale_date: datetime
+    sale_date: UtcDatetime
     product_name: str
     color_code: str
     quantity: int
